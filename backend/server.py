@@ -16,6 +16,11 @@ from typing import List, Optional
 import uuid
 from datetime import datetime, timezone, timedelta
 
+try:
+    import ai_manager
+except ImportError:
+    from backend import ai_manager
+
 ROOT_DIR = Path(__file__).resolve().parent
 load_dotenv(ROOT_DIR / '.env')
 
@@ -131,8 +136,7 @@ CATEGORIES = [
     {"id": "tractor", "label": "Tractor", "icon": "Tractor", "children": []},
     {"id": "tata_ace", "label": "Tata Ace", "icon": "Truck", "children": []},
     {"id": "bolero_leyland", "label": "Leyland / Bolero", "icon": "Truck", "children": []},
-    {"id": "bike", "label": "Bike", "icon": "Bike", "children": []},
-    {"id": "scooter", "label": "Scooter", "icon": "Bike", "children": []},
+    {"id": "bike", "label": "Bike / Scooter", "icon": "Bike", "children": []},
     {"id": "jcb", "label": "JCB", "icon": "Construction", "children": []},
     {"id": "others", "label": "Others", "icon": "Globe", "children": []},
 ]
@@ -268,6 +272,8 @@ class BookingCreate(BaseModel):
     payment_provider: Optional[str] = None  # "phonepe" | "gpay" when online
     worker_photo: Optional[str] = None
     booking_source: Optional[str] = "walkin"
+    photo_source: Optional[str] = "uploaded"
+    ai_metadata_hit: Optional[str] = ""
 
 
 class Booking(BaseModel):
@@ -292,6 +298,16 @@ class Booking(BaseModel):
     created_at: str
     completed_at: Optional[str] = None
     booking_source: Optional[str] = "walkin"
+    free_body_wash_applied: Optional[bool] = False
+    original_price: Optional[int] = None
+    discount_amount: Optional[int] = 0
+    loyalty_wash_number: Optional[int] = None
+    vehicle_photo_hash: Optional[str] = None
+    vehicle_photo_dhash: Optional[str] = None
+    ai_verified: Optional[bool] = None
+    ai_provider: Optional[str] = None
+    ai_description: Optional[str] = None
+    ai_detected_plate: Optional[str] = None
 
 
 class CompleteBookingRequest(BaseModel):
@@ -454,13 +470,22 @@ CATEGORY_ALIASES = {
     "tt": "tempo_traveller",
     "pickup": "bolero_leyland",
     "bolero_leyland": "pickup",
+    "bike": "scooter",
+    "scooter": "bike",
 }
+
+
+def allowed_category_ids(category_id: str) -> List[str]:
+    ids = [category_id]
+    alias = CATEGORY_ALIASES.get(category_id)
+    if alias and alias not in ids:
+        ids.append(alias)
+    return ids
+
 
 @api_router.get("/services/by-category/{category_id}", response_model=List[Service])
 async def services_by_category(category_id: str):
-    target_ids = [category_id]
-    if category_id in CATEGORY_ALIASES:
-        target_ids.append(CATEGORY_ALIASES[category_id])
+    target_ids = allowed_category_ids(category_id)
 
     results = []
     try:
@@ -475,16 +500,18 @@ async def services_by_category(category_id: str):
             if tid in DEFAULT_SERVICE_PRICES:
                 for name, price, desc in DEFAULT_SERVICE_PRICES[tid]:
                     clean_name = name.lower().replace(" ", "_").replace("+", "plus")
-                    svc_id = f"{category_id}_{clean_name}"
+                    svc_id = f"{tid}_{clean_name}"
                     results.append(Service(
                         id=svc_id,
-                        category_id=category_id,
+                        category_id=tid,
                         name=name,
                         price=price,
                         description=desc,
                         active=True
                     ))
-                break
+                if category_id not in ("bike", "scooter"):
+                    break
+        results.sort(key=lambda s: s.price)
 
     return results
 
@@ -579,51 +606,325 @@ async def create_booking(payload: BookingCreate, request: Request):
     if not service_ids:
         raise HTTPException(400, "No services selected")
         
+    valid_cat_ids = set(allowed_category_ids(payload.category_id))
     services = []
     for sid in service_ids:
         svc = await get_service_doc(sid)
-        if svc["category_id"] != payload.category_id:
+        if svc["category_id"] not in valid_cat_ids:
             raise HTTPException(400, f"Service {svc['name']} does not belong to the selected category")
         services.append(svc)
         
     total_price = sum(s["price"] for s in services)
     combined_names = ", ".join(s["name"] for s in services)
     
-    leaf = LEAF_BY_ID[payload.category_id]
-    if payload.payment_method == "online":
-        token = "Pending Payment"
-        status = "pending"
-        payment_status = "pending"
+    # 1. AI Vision & Anti-Cheat Photo Verification (or bypass if Security System is OFF)
+    sys_settings = await ai_manager.get_ai_settings(db)
+    security_on = bool(sys_settings.get("security_enabled", True))
+    offer_on = bool(sys_settings.get("offer_enabled", True))
+
+    if not payload.vehicle_photo:
+        raise HTTPException(
+            400,
+            "Vehicle photo is required so AI can verify the number plate. / "
+            "AI ನಂಬರ್ ಪ್ಲೇಟ್ ಪರಿಶೀಲಿಸಲು ವಾಹನದ ಫೋಟೋ ಅಗತ್ಯವಿದೆ.",
+        )
+
+    valid_photo, photo_err, photo_meta = await ai_manager.verify_vehicle_photo_anti_cheat(
+        db,
+        "" if security_on else (payload.vehicle_number or ""),
+        payload.vehicle_photo,
+        payload.category_id,
+        require_ai_plate=security_on,
+        photo_source=payload.photo_source or "uploaded",
+        ai_metadata_hit=payload.ai_metadata_hit or "",
+    )
+    if not valid_photo:
+        await ai_manager.log_fraud_attempt(
+            db, payload.vehicle_number, photo_meta.get("fraud_reason", "photo_rejected"), photo_err
+        )
+        raise HTTPException(400, photo_err)
+
+    if security_on:
+        # Strictly use ONLY the AI-detected license plate (prevents any client-side/proxy spoofing!)
+        norm_vnum = ai_manager.normalize_vehicle_number(photo_meta.get("ai_detected_plate", ""))
+        if not norm_vnum:
+            raise HTTPException(
+                400,
+                "Could not detect license plate from photo. Please upload a clear photo showing the full number plate. / "
+                "ಫೋಟೋದಿಂದ ನಂಬರ್ ಪ್ಲೇಟ್ ಗುರುತಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ನಂಬರ್ ಪ್ಲೇಟ್ ಸ್ಪಷ್ಟವಾಗಿ ಕಾಣುವ ಫೋಟೋ ಅಪ್‌ಲೋಡ್ ಮಾಡಿ.",
+            )
     else:
+        norm_vnum = (
+            ai_manager.normalize_vehicle_number(photo_meta.get("ai_detected_plate") or payload.vehicle_number or "")
+            or "WALKIN"
+        )
+
+    # 2. Check 4-Paid-Wash (30-Day Rolling Cycle) Loyalty -> 5th Wash Body Wash FREE (only Body Wash / Full Wash counts)
+    loyalty_info = await ai_manager.get_vehicle_loyalty_status(db, norm_vnum)
+    is_free_eligible = bool(offer_on and loyalty_info.get("is_eligible_for_free_body_wash", False))
+    is_qualifying_wash = ai_manager.is_qualifying_loyalty_wash(combined_names)
+
+    body_wash_discount = 0
+    free_applied = False
+    if is_free_eligible:
+        # User rule: ONLY Body Wash is free on the 5th wash
+        body_services = [s for s in services if ai_manager.is_body_wash_service(s["name"])]
+        if body_services:
+            body_wash_discount = body_services[0]["price"]
+            free_applied = True
+            logger.info(
+                f"[5th Wash Free Body Wash] Applied for {norm_vnum}! Discount: ₹{body_wash_discount}"
+            )
+
+    final_price = max(0, total_price - body_wash_discount)
+
+    # Compress stored photos down to ~15-25 KB so MongoDB Atlas 512MB free tier lasts years
+    stored_vehicle_photo = ai_manager.shrink_photo_for_storage(payload.vehicle_photo, max_dim=480, quality=55)
+    stored_worker_photo = ai_manager.shrink_photo_for_storage(payload.worker_photo, max_dim=360, quality=50)
+
+    leaf = LEAF_BY_ID[payload.category_id]
+    if final_price == 0 or payload.payment_method != "online":
         token = await generate_daily_token()
         status = "queued"
         payment_status = "paid"
+    else:
+        token = "Pending Payment"
+        status = "pending"
+        payment_status = "pending"
     
     booking = Booking(
         id=str(uuid.uuid4()),
         token=token,
         customer_name=payload.customer_name.strip(),
         phone=payload.phone.strip(),
-        vehicle_number=payload.vehicle_number.strip().upper(),
-        vehicle_photo=payload.vehicle_photo,
+        vehicle_number=norm_vnum or payload.vehicle_number.strip().upper(),
+        vehicle_photo=stored_vehicle_photo,
         category_id=payload.category_id,
         category_label=leaf["label"],
         parent_category_id=leaf["parent_id"],
         parent_category_label=leaf["parent_label"],
         service_id=payload.service_id,
         service_name=combined_names,
-        price=total_price,
+        price=final_price,
+        original_price=total_price,
+        discount_amount=body_wash_discount,
+        free_body_wash_applied=free_applied,
+        loyalty_wash_number=(loyalty_info.get("next_wash_number", 1) if is_qualifying_wash else None),
+        vehicle_photo_hash=photo_meta.get("vehicle_photo_hash"),
+        vehicle_photo_dhash=photo_meta.get("vehicle_photo_dhash"),
+        ai_verified=photo_meta.get("ai_verified", False),
+        ai_provider=photo_meta.get("ai_provider"),
+        ai_description=photo_meta.get("ai_description", ""),
+        ai_detected_plate=norm_vnum,
         payment_method=payload.payment_method,
         payment_provider=payload.payment_provider if payload.payment_method == "online" else None,
         payment_status=payment_status,
         status=status,
-        worker_photo=payload.worker_photo,
+        worker_photo=stored_worker_photo,
         created_at=now_ist_iso(),
         booking_source=payload.booking_source or "walkin"
     )
     doc = booking.model_dump()
     await db.bookings.insert_one(doc)
+    try:
+        import time as _time, asyncio
+        global LAST_CLEANUP
+        if _time.time() - LAST_CLEANUP > 3600:
+            LAST_CLEANUP = _time.time()
+            asyncio.create_task(auto_cleanup_old_photos())
+    except Exception:
+        pass
     return booking
+
+
+class VerifyPhotoPayload(BaseModel):
+    vehicle_number: Optional[str] = ""
+    vehicle_photo: str
+    category_id: Optional[str] = ""
+    photo_source: Optional[str] = "uploaded"
+    ai_metadata_hit: Optional[str] = ""
+
+
+class OwnerAiChatRequest(BaseModel):
+    owner_pin: str
+    message: str
+
+
+class AiSettingsUpdate(BaseModel):
+    owner_pin: str
+    groq_api_key: Optional[str] = None
+    gemini_api_key: Optional[str] = None
+    ollama_base_url: Optional[str] = None
+    cooldown_hours: Optional[int] = None
+    strict_duplicate_photo: Optional[bool] = None
+    strict_ai_block: Optional[bool] = None
+    strict_plate_match: Optional[bool] = None
+    strict_vehicle_consistency: Optional[bool] = None
+
+
+@api_router.get("/loyalty/status")
+async def get_loyalty_status(vehicle_number: str = ""):
+    return await ai_manager.get_vehicle_loyalty_status(db, vehicle_number)
+
+
+@api_router.post("/loyalty/verify-photo")
+async def verify_photo_endpoint(payload: VerifyPhotoPayload):
+    sys_settings = await ai_manager.get_ai_settings(db)
+    security_on = bool(sys_settings.get("security_enabled", True))
+    offer_on = bool(sys_settings.get("offer_enabled", True))
+    valid, msg, meta = await ai_manager.verify_vehicle_photo_anti_cheat(
+        db,
+        "" if security_on else (payload.vehicle_number or ""),
+        payload.vehicle_photo,
+        payload.category_id or "",
+        require_ai_plate=security_on,
+        photo_source=payload.photo_source or "uploaded",
+        ai_metadata_hit=payload.ai_metadata_hit or "",
+    )
+    if not valid:
+        await ai_manager.log_fraud_attempt(
+            db, meta.get("detected_plate", ""), meta.get("fraud_reason", "photo_rejected"), msg
+        )
+        raise HTTPException(400, msg)
+
+    detected = meta.get("ai_detected_plate") or ""
+    loyalty_info = await ai_manager.get_vehicle_loyalty_status(db, detected) if (detected and offer_on) else None
+    return {
+        "success": True,
+        "message": msg,
+        "meta": meta,
+        "loyalty": loyalty_info,
+        "controls": {"offer_enabled": offer_on, "security_enabled": security_on},
+    }
+
+
+@api_router.get("/ai/owner-overview")
+async def get_owner_ai_overview(pin: str):
+    await verify_owner_pin_or_raise(pin)
+    ctx = await ai_manager.build_owner_database_context(db)
+    settings = await ai_manager.get_ai_settings(db)
+    m_client = globals().get("mongo_client")
+    storage_stats = await ai_manager.get_cluster_storage_stats(db, m_client)
+    return {
+        "overview": ctx,
+        "storage_stats": storage_stats,
+        "settings": {
+            "groq_configured": bool(settings.get("groq_api_key")),
+            "gemini_configured": bool(settings.get("gemini_api_key")),
+            "ollama_base_url": settings.get("ollama_base_url", ""),
+            "cooldown_hours": settings.get("cooldown_hours", 0),
+            "strict_duplicate_photo": settings.get("strict_duplicate_photo", True),
+            "strict_ai_block": settings.get("strict_ai_block", True),
+            "strict_plate_match": settings.get("strict_plate_match", True),
+            "strict_vehicle_consistency": settings.get("strict_vehicle_consistency", True),
+        },
+    }
+
+
+@api_router.post("/ai/run-cleanup")
+async def trigger_smart_cleanup(payload: OwnerActionRequest):
+    await verify_owner_pin_or_raise(payload.owner_pin)
+    m_client = globals().get("mongo_client")
+    return await ai_manager.enforce_free_tier_storage_guard(db, m_client)
+
+
+@api_router.get("/ai/vehicle-history")
+async def get_ai_vehicle_history(pin: str, vehicle_number: str):
+    await verify_owner_pin_or_raise(pin)
+    return await ai_manager.get_vehicle_full_history(db, vehicle_number)
+
+
+@api_router.post("/ai/owner-chat")
+async def owner_ai_chat(payload: OwnerAiChatRequest):
+    await verify_owner_pin_or_raise(payload.owner_pin)
+    return await ai_manager.run_owner_ai_assistant(db, payload.message)
+
+
+@api_router.post("/ai/settings")
+async def update_ai_settings(payload: AiSettingsUpdate):
+    await verify_owner_pin_or_raise(payload.owner_pin)
+    existing = await db.config.find_one({"_id": "ai_settings"}, {"_id": 0}) or {}
+    update_doc = dict(existing)
+    if payload.groq_api_key is not None and payload.groq_api_key.strip():
+        update_doc["groq_api_key"] = payload.groq_api_key.strip()
+    if payload.gemini_api_key is not None and payload.gemini_api_key.strip():
+        update_doc["gemini_api_key"] = payload.gemini_api_key.strip()
+    if payload.ollama_base_url is not None:
+        update_doc["ollama_base_url"] = payload.ollama_base_url.strip()
+    if payload.cooldown_hours is not None:
+        update_doc["cooldown_hours"] = max(0, int(payload.cooldown_hours))
+    if payload.strict_duplicate_photo is not None:
+        update_doc["strict_duplicate_photo"] = bool(payload.strict_duplicate_photo)
+    if payload.strict_ai_block is not None:
+        update_doc["strict_ai_block"] = bool(payload.strict_ai_block)
+    if payload.strict_plate_match is not None:
+        update_doc["strict_plate_match"] = bool(payload.strict_plate_match)
+    if payload.strict_vehicle_consistency is not None:
+        update_doc["strict_vehicle_consistency"] = bool(payload.strict_vehicle_consistency)
+
+    update_doc["_id"] = "ai_settings"
+    await db.config.update_one({"_id": "ai_settings"}, {"$set": update_doc}, upsert=True)
+    return {"success": True}
+
+
+MASTER_SECURITY_PIN = "78920"
+
+
+class SecurityPinRequest(BaseModel):
+    security_pin: str
+
+
+class SystemControlsUpdate(BaseModel):
+    security_pin: str
+    offer_enabled: Optional[bool] = None
+    security_enabled: Optional[bool] = None
+
+
+@api_router.get("/system/controls")
+async def get_system_controls():
+    settings = await ai_manager.get_ai_settings(db)
+    return {
+        "offer_enabled": bool(settings.get("offer_enabled", True)),
+        "security_enabled": bool(settings.get("security_enabled", True)),
+    }
+
+
+@api_router.post("/system/verify-security-pin")
+async def verify_master_security_pin(payload: SecurityPinRequest):
+    if (payload.security_pin or "").strip() != MASTER_SECURITY_PIN:
+        raise HTTPException(
+            403,
+            "Invalid Security PIN! / ತಪ್ಪಾದ ಭದ್ರತಾ ಪಿನ್!",
+        )
+    settings = await ai_manager.get_ai_settings(db)
+    return {
+        "success": True,
+        "offer_enabled": bool(settings.get("offer_enabled", True)),
+        "security_enabled": bool(settings.get("security_enabled", True)),
+    }
+
+
+@api_router.post("/system/controls")
+async def update_system_controls(payload: SystemControlsUpdate):
+    if (payload.security_pin or "").strip() != MASTER_SECURITY_PIN:
+        raise HTTPException(
+            403,
+            "Invalid Security PIN! Only PIN 78920 can change Offer or Security settings. / ತಪ್ಪಾದ ಭದ್ರತಾ ಪಿನ್!",
+        )
+    existing = await db.config.find_one({"_id": "ai_settings"}, {"_id": 0}) or {}
+    update_doc = dict(existing)
+    if payload.offer_enabled is not None:
+        update_doc["offer_enabled"] = bool(payload.offer_enabled)
+    if payload.security_enabled is not None:
+        update_doc["security_enabled"] = bool(payload.security_enabled)
+    update_doc["_id"] = "ai_settings"
+    await db.config.update_one({"_id": "ai_settings"}, {"$set": update_doc}, upsert=True)
+    settings = await ai_manager.get_ai_settings(db)
+    return {
+        "success": True,
+        "offer_enabled": bool(settings.get("offer_enabled", True)),
+        "security_enabled": bool(settings.get("security_enabled", True)),
+    }
 
 
 @api_router.get("/bookings/latest-id")
@@ -638,31 +939,11 @@ async def get_latest_id():
 
 async def auto_cleanup_old_photos():
     try:
-        from datetime import datetime, timedelta
-        now_ist = datetime.utcnow() + timedelta(hours=5, minutes=30)
-        fifteen_days_ago = (now_ist - timedelta(days=15)).isoformat()
-        seven_days_ago = (now_ist - timedelta(days=7)).isoformat()
-        
-        # 1. Clear heavy Base64 image strings older than 15 days to keep DB size < 5MB
-        await db.bookings.update_many(
-            {"created_at": {"$lt": fifteen_days_ago}},
-            {"$set": {"vehicle_photo": "", "worker_photo": ""}}
-        )
-        
-        # 2. Purge abandoned/unpaid draft attempts older than 7 days
-        await db.bookings.delete_many(
-            {
-                "created_at": {"$lt": seven_days_ago},
-                "payment_status": "pending",
-                "payment_method": "online"
-            }
-        )
-        
-        # 3. Flush in-memory status check cache to prevent memory buildup
+        m_client = globals().get("mongo_client")
+        res = await ai_manager.enforce_free_tier_storage_guard(db, m_client)
         if len(LAST_STATUS_CHECK) > 100:
             LAST_STATUS_CHECK.clear()
-            
-        logger.info("Automatic database photo purging and cache cleanup finished.")
+        logger.info(f"Automatic storage guard completed: {res.get('actions')} | cluster={res.get('stats', {}).get('cluster_storage_mb')} MB")
     except Exception as ex:
         logger.error(f"Automatic database cleanup failed: {str(ex)}")
 
@@ -886,10 +1167,11 @@ async def complete_booking(booking_id: str, payload: CompleteBookingRequest = Co
         "completed_at": now_ist_iso(),
     }
     if doc["payment_method"] == "cash":
-        update["worker_photo"] = payload.worker_photo or doc.get("worker_photo")
+        w_photo = payload.worker_photo or doc.get("worker_photo")
+        update["worker_photo"] = ai_manager.shrink_photo_for_storage(w_photo, max_dim=360, quality=50)
         update["payment_status"] = "paid"
     if payload.worker_photo and doc["payment_method"] != "cash":
-        update["worker_photo"] = payload.worker_photo
+        update["worker_photo"] = ai_manager.shrink_photo_for_storage(payload.worker_photo, max_dim=360, quality=50)
 
     await db.bookings.update_one({"id": booking_id}, {"$set": update})
     new_doc = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
@@ -1077,9 +1359,9 @@ async def verify_pin(payload: PinRequest):
         owner_pin = cache.get("owner_pin", "9999")
         is_valid = (p == owner_pin or p == "9999")
     elif r == "cash":
-        cash_pin = cache.get("cash_pin", "9743")
+        cash_pin = cache.get("cash_pin", "9999")
         owner_pin = cache.get("owner_pin", "9999")
-        is_valid = (p == cash_pin or p == "9743" or p == owner_pin or p == "9999")
+        is_valid = (p == cash_pin or p == "9999" or p == owner_pin)
     elif r in ("worker", "staff"):
         worker_pin = cache.get("worker_pin", "1234")
         owner_pin = cache.get("owner_pin", "9999")
@@ -1217,7 +1499,7 @@ async def _get_oauth_token():
 
 async def _phonepe_initiate_real(booking_id: str, amount_rupees: int, phone: str):
     env = os.environ.get("PHONEPE_ENV", "sandbox")
-    frontend_url = os.environ.get("FRONTEND_URL", "http://localhost:3000")
+    frontend_url = os.environ.get("FRONTEND_URL", "https://anjana-wash.netlify.app")
     
     merchant_id = os.environ.get("PHONEPE_MERCHANT_ID")
     salt_key = os.environ.get("PHONEPE_SALT_KEY")
@@ -1439,8 +1721,8 @@ app.include_router(api_router)
 
 app.add_middleware(
     CORSMiddleware,
+    allow_origin_regex=".*",
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -1475,6 +1757,14 @@ async def background_payment_sync_loop():
         await asyncio.sleep(3)
 
 
+async def background_storage_guard_loop():
+    import asyncio
+    logger.info("Starting background 6-hour storage guard loop...")
+    while True:
+        await asyncio.sleep(6 * 3600)
+        await auto_cleanup_old_photos()
+
+
 @app.on_event("startup")
 async def startup_event():
     import asyncio
@@ -1491,7 +1781,12 @@ async def startup_event():
             await migrate_legacy_bookings()
         except Exception as e:
             logger.error(f"migrate_legacy_bookings error: {e}")
+        try:
+            await auto_cleanup_old_photos()
+        except Exception as e:
+            logger.error(f"startup storage guard error: {e}")
         asyncio.create_task(background_payment_sync_loop())
+        asyncio.create_task(background_storage_guard_loop())
 
     asyncio.create_task(safe_startup())
 
