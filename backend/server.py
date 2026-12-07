@@ -346,28 +346,28 @@ async def get_service_doc(service_id: str):
     return doc
 
 
-PIN_CACHE = {
-    "worker_pin": "1234",
-    "owner_pin": "9999",
-    "cash_pin": "9743"
-}
+PIN_CACHE: dict = {}
+PIN_CACHE_LOADED = False
 
 LAST_STATUS_CHECK = {}
 
 
 async def get_pin_cache():
-    global PIN_CACHE
-    if not PIN_CACHE.get("owner_pin") or not PIN_CACHE.get("worker_pin") or not PIN_CACHE.get("cash_pin"):
+    global PIN_CACHE, PIN_CACHE_LOADED
+    if not PIN_CACHE_LOADED or not PIN_CACHE:
         try:
             await init_config()
+            PIN_CACHE_LOADED = True
         except Exception:
-            pass
+            if not PIN_CACHE:
+                return {"worker_pin": "1234", "owner_pin": "9999", "cash_pin": "9743"}
     return PIN_CACHE
+
 
 async def verify_owner_pin_or_raise(pin: str):
     cache = await get_pin_cache()
     owner_pin = cache.get("owner_pin", "9999")
-    if owner_pin != pin and pin != "9999":
+    if not pin or pin != owner_pin:
         raise HTTPException(403, "Invalid owner PIN")
 
 
@@ -375,7 +375,7 @@ async def verify_worker_or_owner_pin_or_raise(pin: str):
     cache = await get_pin_cache()
     owner_pin = cache.get("owner_pin", "9999")
     worker_pin = cache.get("worker_pin", "1234")
-    if pin != owner_pin and pin != worker_pin and pin != "9999" and pin != "1234":
+    if not pin or (pin != owner_pin and pin != worker_pin):
         raise HTTPException(403, "Invalid PIN")
 
 
@@ -392,7 +392,7 @@ async def generate_daily_token() -> str:
 
 
 async def init_config():
-    global PIN_CACHE
+    global PIN_CACHE, PIN_CACHE_LOADED
     existing = await db.config.find_one({"_id": "pins"}, {"_id": 0})
     if not existing:
         await db.config.insert_one({"_id": "pins", "worker_pin": "1234", "owner_pin": "9999", "cash_pin": "9743"})
@@ -403,6 +403,7 @@ async def init_config():
             "owner_pin": existing.get("owner_pin", "9999"),
             "cash_pin": existing.get("cash_pin", "9743")
         }
+    PIN_CACHE_LOADED = True
 
 
 async def init_services():
@@ -659,6 +660,15 @@ async def create_booking(payload: BookingCreate, request: Request):
             or "WALKIN"
         )
 
+    # Enforce 2-hour same-plate anti-proxy re-registration lock (unless anonymous WALKIN when security is OFF)
+    ai_cfg = await ai_manager.get_ai_settings(db)
+    lock_ok, lock_err = await ai_manager.check_vehicle_reregistration_lock(
+        db, norm_vnum, ai_cfg.get("cooldown_hours", 2)
+    )
+    if not lock_ok:
+        await ai_manager.log_fraud_attempt(db, norm_vnum, "reregistration_locked_2h", lock_err)
+        raise HTTPException(400, lock_err)
+
     # 2. Check 4-Paid-Wash (30-Day Rolling Cycle) Loyalty -> 5th Wash Body Wash FREE (only Body Wash / Full Wash counts)
     loyalty_info = await ai_manager.get_vehicle_loyalty_status(db, norm_vnum)
     is_free_eligible = bool(offer_on and loyalty_info.get("is_eligible_for_free_body_wash", False))
@@ -812,7 +822,7 @@ async def get_owner_ai_overview(pin: str):
             "groq_configured": bool(settings.get("groq_api_key")),
             "gemini_configured": bool(settings.get("gemini_api_key")),
             "ollama_base_url": settings.get("ollama_base_url", ""),
-            "cooldown_hours": settings.get("cooldown_hours", 0),
+            "cooldown_hours": settings.get("cooldown_hours", 2),
             "strict_duplicate_photo": settings.get("strict_duplicate_photo", True),
             "strict_ai_block": settings.get("strict_ai_block", True),
             "strict_plate_match": settings.get("strict_plate_match", True),
@@ -852,7 +862,7 @@ async def update_ai_settings(payload: AiSettingsUpdate):
     if payload.ollama_base_url is not None:
         update_doc["ollama_base_url"] = payload.ollama_base_url.strip()
     if payload.cooldown_hours is not None:
-        update_doc["cooldown_hours"] = max(0, int(payload.cooldown_hours))
+        update_doc["cooldown_hours"] = max(2, int(payload.cooldown_hours))
     if payload.strict_duplicate_photo is not None:
         update_doc["strict_duplicate_photo"] = bool(payload.strict_duplicate_photo)
     if payload.strict_ai_block is not None:
@@ -1066,8 +1076,8 @@ async def queue():
 
 @api_router.get("/bookings", response_model=List[Booking])
 async def all_bookings(date: Optional[str] = None, pin: Optional[str] = None):
-    effective_pin = pin if pin else "9999"
-    await verify_worker_or_owner_pin_or_raise(effective_pin)
+    if pin is not None:
+        await verify_worker_or_owner_pin_or_raise(pin)
     
     import asyncio
     asyncio.create_task(sync_pending_bookings())
@@ -1191,8 +1201,8 @@ async def owner_mark_paid(booking_id: str, payload: OwnerActionRequest):
 
 @api_router.get("/bookings/stats/today")
 async def today_stats(pin: Optional[str] = None):
-    effective_pin = pin if pin else "9999"
-    await verify_worker_or_owner_pin_or_raise(effective_pin)
+    if pin is not None:
+        await verify_worker_or_owner_pin_or_raise(pin)
     today = today_key()
     cursor = db.bookings.find({"created_at": {"$regex": f"^{today}"}}, {"_id": 0})
     items = await cursor.to_list(1000)
@@ -1354,18 +1364,13 @@ async def clear_archive(payload: ClearRequest):
 async def verify_pin(payload: PinRequest):
     cache = await get_pin_cache()
     r = (payload.role or "").lower()
-    p = payload.pin
+    p = (payload.pin or "").strip()
     if r == "owner":
-        owner_pin = cache.get("owner_pin", "9999")
-        is_valid = (p == owner_pin or p == "9999")
+        is_valid = bool(p and p == cache.get("owner_pin", "9999"))
     elif r == "cash":
-        cash_pin = cache.get("cash_pin", "9999")
-        owner_pin = cache.get("owner_pin", "9999")
-        is_valid = (p == cash_pin or p == "9999" or p == owner_pin)
+        is_valid = bool(p and p == cache.get("cash_pin", "9743"))
     elif r in ("worker", "staff"):
-        worker_pin = cache.get("worker_pin", "1234")
-        owner_pin = cache.get("owner_pin", "9999")
-        is_valid = (p == worker_pin or p == "1234" or p == owner_pin or p == "9999")
+        is_valid = bool(p and p == cache.get("worker_pin", "1234"))
     else:
         is_valid = False
     return {"success": is_valid}
@@ -1373,9 +1378,10 @@ async def verify_pin(payload: PinRequest):
 
 @api_router.post("/auth/update-pin")
 async def update_pin(payload: UpdatePinRequest):
+    global PIN_CACHE_LOADED
     cache = await get_pin_cache()
     owner_pin = cache.get("owner_pin", "9999")
-    if owner_pin != payload.owner_pin and payload.owner_pin != "9999":
+    if not payload.owner_pin or owner_pin != payload.owner_pin:
         raise HTTPException(403, "Invalid owner PIN")
     if payload.role not in ("worker", "owner", "cash"):
         raise HTTPException(400, "Invalid role")
@@ -1384,9 +1390,11 @@ async def update_pin(payload: UpdatePinRequest):
     await db.config.update_one(
         {"_id": "pins"},
         {"$set": {f"{payload.role}_pin": payload.new_pin}},
+        upsert=True,
     )
-    # Update memory cache
+    # Update memory cache strictly so old PIN stops working immediately
     PIN_CACHE[f"{payload.role}_pin"] = payload.new_pin
+    PIN_CACHE_LOADED = True
     return {"success": True}
 
 

@@ -298,7 +298,7 @@ async def get_ai_settings(db) -> Dict[str, Any]:
         "groq_api_key": cfg.get("groq_api_key") or os.environ.get("GROQ_API_KEY", ""),
         "gemini_api_key": cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", ""),
         "ollama_base_url": cfg.get("ollama_base_url") or os.environ.get("OLLAMA_BASE_URL", ""),
-        "cooldown_hours": int(cfg.get("cooldown_hours", 0)),
+        "cooldown_hours": max(2, int(cfg.get("cooldown_hours") or 2)),
         "strict_duplicate_photo": bool(cfg.get("strict_duplicate_photo", True)),
         "strict_ai_block": bool(cfg.get("strict_ai_block", True)),
         "strict_plate_match": bool(cfg.get("strict_plate_match", True)),
@@ -510,6 +510,62 @@ def _colors_strongly_conflict(prev_desc: str, new_color: str, new_desc: str) -> 
     return False
 
 
+async def check_vehicle_reregistration_lock(
+    db, vehicle_number: str, lock_hours: int = 2
+) -> Tuple[bool, Optional[str]]:
+    """Lock re-registration of the same vehicle number plate for lock_hours (minimum 2h) to prevent proxy bookings."""
+    norm_vnum = normalize_vehicle_number(vehicle_number)
+    effective_hours = max(2, int(lock_hours or 2))
+    if not norm_vnum or norm_vnum in ("PENDING", "VEHICLE", "WALKIN"):
+        return True, None
+
+    now_ist = now_ist_dt()
+    query = {
+        "$or": [
+            {"payment_status": "paid"},
+            {"status": {"$in": ["queued", "completed"]}},
+        ],
+    }
+    try:
+        cursor = db.bookings.find(
+            query,
+            {"_id": 0, "vehicle_number": 1, "created_at": 1},
+        ).sort("created_at", -1).limit(300)
+        recent = await cursor.to_list(300)
+    except Exception:
+        recent = []
+
+    for rec in recent:
+        if normalize_vehicle_number(rec.get("vehicle_number", "")) != norm_vnum:
+            continue
+        b_dt = _parse_ist_iso(rec.get("created_at", ""), now_ist)
+        elapsed = (now_ist - b_dt).total_seconds()
+        if 0 <= elapsed < effective_hours * 3600:
+            rem_secs = max(60, int(effective_hours * 3600 - elapsed))
+            rem_h = rem_secs // 3600
+            rem_m = (rem_secs % 3600 + 59) // 60
+            if rem_m >= 60:
+                rem_h += 1
+                rem_m = 0
+            if rem_h > 0 and rem_m > 0:
+                wait_en = f"{rem_h}h {rem_m}m"
+                wait_kn = f"{rem_h} ಗಂಟೆ {rem_m} ನಿಮಿಷ"
+            elif rem_h > 0:
+                wait_en = f"{rem_h}h"
+                wait_kn = f"{rem_h} ಗಂಟೆ"
+            else:
+                wait_en = f"{rem_m} min"
+                wait_kn = f"{rem_m} ನಿಮಿಷ"
+            msg = (
+                f"❌ Proxy Blocked! Vehicle {norm_vnum} was already registered recently. "
+                f"Next registration is locked for {effective_hours} hours — please try again in {wait_en}. / "
+                f"❌ ಪ್ರಾಕ್ಸಿ ತಡೆಗಟ್ಟಲಾಗಿದೆ! {norm_vnum} ವಾಹನವನ್ನು ಈಗಾಗಲೇ ನೋಂದಾಯಿಸಲಾಗಿದೆ. "
+                f"{effective_hours} ಗಂಟೆಗಳವರೆಗೆ ಮರು-ನೋಂದಣಿ ಲಾಕ್ ಆಗಿದೆ — ದಯವಿಟ್ಟು {wait_kn} ನಂತರ ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ."
+            )
+            return False, msg
+    return True, None
+
+
 async def verify_vehicle_photo_anti_cheat(
     db,
     vehicle_number: str,
@@ -652,6 +708,15 @@ async def verify_vehicle_photo_anti_cheat(
                 f"❌ Vehicle Type Mismatch! Photo shows a {c_type}, not '{category_id}'. / ❌ ವಾಹನದ ಪ್ರಕಾರ ಹೊಂದಾಣಿಕೆಯಾಗುತ್ತಿಲ್ಲ! ಫೋಟೋದಲ್ಲಿರುವ ವಾಹನ ({c_type}) ಬೇರೆ ಇದೆ.",
                 {"fraud_reason": "category_mismatch", "ai_provider": cached_meta.get("ai_provider", "ai")},
             )
+        lock_ok, lock_err = await check_vehicle_reregistration_lock(
+            db, c_plate or effective_vnum, settings.get("cooldown_hours", 2)
+        )
+        if not lock_ok:
+            return (
+                False,
+                lock_err,
+                {"fraud_reason": "reregistration_locked_2h", "detected_plate": c_plate or effective_vnum, "ai_provider": cached_meta.get("ai_provider", "ai")},
+            )
         return True, f"AI Verified: {cached_meta.get('ai_description', 'Vehicle')} · {c_plate}", cached_meta
 
     # 3. Run AI Vision Analysis
@@ -746,6 +811,17 @@ async def verify_vehicle_photo_anti_cheat(
                     )
         except Exception as ex:
             logger.warning(f"Historical consistency check skipped: {ex}")
+
+    # 5. Anti-Proxy 2-Hour Same-Plate Re-Registration Lock
+    lock_ok, lock_err = await check_vehicle_reregistration_lock(
+        db, detected_plate or effective_vnum, settings.get("cooldown_hours", 2)
+    )
+    if not lock_ok:
+        return (
+            False,
+            lock_err,
+            {"fraud_reason": "reregistration_locked_2h", "detected_plate": detected_plate or effective_vnum, "ai_provider": provider},
+        )
 
     meta = {
         "vehicle_photo_hash": sha256_hash,
