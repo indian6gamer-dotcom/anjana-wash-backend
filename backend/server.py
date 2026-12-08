@@ -661,9 +661,9 @@ async def create_booking(payload: BookingCreate, request: Request):
             or "WALKIN"
         )
 
-    # Enforce 2-hour same-plate anti-proxy re-registration lock unless Allow Proxy switch is ON
+    # Enforce 2-hour same-plate anti-proxy re-registration lock only when Security is ON and Allow Proxy is OFF
     ai_cfg = await ai_manager.get_ai_settings(db)
-    if not ai_cfg.get("proxy_enabled", False):
+    if security_on and not ai_cfg.get("proxy_enabled", False):
         lock_ok, lock_err = await ai_manager.check_vehicle_reregistration_lock(
             db, norm_vnum, ai_cfg.get("cooldown_hours", 2)
         )
