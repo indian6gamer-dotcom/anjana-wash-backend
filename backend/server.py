@@ -622,7 +622,7 @@ async def create_booking(payload: BookingCreate, request: Request):
     sys_settings = await ai_manager.get_ai_settings(db)
     security_on = bool(sys_settings.get("security_enabled", True))
     offer_on = bool(sys_settings.get("offer_enabled", True))
-    proxy_on = bool(sys_settings.get("proxy_enabled", True))
+    proxy_on = bool(sys_settings.get("proxy_enabled", False))
 
     if not payload.vehicle_photo:
         raise HTTPException(
@@ -661,9 +661,9 @@ async def create_booking(payload: BookingCreate, request: Request):
             or "WALKIN"
         )
 
-    # Enforce 2-hour same-plate anti-proxy re-registration lock when Proxy System is ON
+    # Enforce 2-hour same-plate anti-proxy re-registration lock unless Allow Proxy switch is ON
     ai_cfg = await ai_manager.get_ai_settings(db)
-    if ai_cfg.get("proxy_enabled", True):
+    if not ai_cfg.get("proxy_enabled", False):
         lock_ok, lock_err = await ai_manager.check_vehicle_reregistration_lock(
             db, norm_vnum, ai_cfg.get("cooldown_hours", 2)
         )
@@ -784,7 +784,7 @@ async def verify_photo_endpoint(payload: VerifyPhotoPayload):
     sys_settings = await ai_manager.get_ai_settings(db)
     security_on = bool(sys_settings.get("security_enabled", True))
     offer_on = bool(sys_settings.get("offer_enabled", True))
-    proxy_on = bool(sys_settings.get("proxy_enabled", True))
+    proxy_on = bool(sys_settings.get("proxy_enabled", False))
     valid, msg, meta = await ai_manager.verify_vehicle_photo_anti_cheat(
         db,
         "" if security_on else (payload.vehicle_number or ""),
@@ -898,7 +898,7 @@ def _controls_response(settings: dict) -> dict:
     return {
         "offer_enabled": bool(settings.get("offer_enabled", True)),
         "security_enabled": bool(settings.get("security_enabled", True)),
-        "proxy_enabled": bool(settings.get("proxy_enabled", True)),
+        "proxy_enabled": bool(settings.get("proxy_enabled", False)),
     }
 
 
