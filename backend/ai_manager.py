@@ -32,9 +32,17 @@ def normalize_vehicle_number(v_num: Optional[str]) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", v_num).upper()
 
 
-def is_body_wash_service(service_name: str) -> bool:
+def is_body_wash_service(service_name: str, category_id: str = "") -> bool:
     name_l = (service_name or "").strip().lower()
-    return "body wash" in name_l or "bodywash" in name_l or "body_wash" in name_l
+    if "body wash" in name_l or "bodywash" in name_l or "body_wash" in name_l:
+        return True
+    # Bike / Scooter has no "Body Wash" service; its base Foam/Full wash (without diesel spray) is the free 5th wash
+    if (category_id or "").strip().lower() in ("bike", "scooter"):
+        has_wash = "foam wash" in name_l or "full wash" in name_l or "fullwash" in name_l
+        has_diesel = "diesel" in name_l or "disel" in name_l
+        if has_wash and not has_diesel:
+            return True
+    return False
 
 
 def is_qualifying_loyalty_wash(service_name: str) -> bool:
@@ -905,10 +913,7 @@ async def get_vehicle_loyalty_status(db, vehicle_number: str) -> Dict[str, Any]:
             "message": "Upload vehicle photo with clear number plate to track 4-wash Free Body Wash progress.",
         }
 
-    allow_proxy = bool(settings.get("proxy_enabled", False))
-    cooldown_hours = 0 if allow_proxy else settings.get("cooldown_hours", 0)
-
-    # Query all paid/queued/completed bookings chronologically so rolling 30-day cycle works across months
+    # Query all paid/queued/completed bookings chronologically so rolling 30-day cycle matches Owner dashboard 1:1
     query = {
         "$or": [
             {"payment_status": "paid"},
@@ -968,15 +973,10 @@ async def get_vehicle_loyalty_status(db, vehicle_number: str) -> Dict[str, Any]:
             free_claimed += 1
             total_qualifying += 1
             paid_in_cycle = max(0, paid_in_cycle - 4)
-            last_dt = b_dt
-            continue
-
-        if cooldown_hours > 0 and last_dt and (b_dt - last_dt).total_seconds() < cooldown_hours * 3600:
             continue
 
         paid_in_cycle += 1
         total_qualifying += 1
-        last_dt = b_dt
 
     # Check if the active 30-day cycle has expired right now -> reset!
     if cycle_start_dt is not None and (now_ist - cycle_start_dt).total_seconds() >= 30 * 86400:

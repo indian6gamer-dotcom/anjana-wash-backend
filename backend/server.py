@@ -679,8 +679,11 @@ async def create_booking(payload: BookingCreate, request: Request):
     body_wash_discount = 0
     free_applied = False
     if is_free_eligible:
-        # User rule: ONLY Body Wash is free on the 5th wash
-        body_services = [s for s in services if ai_manager.is_body_wash_service(s["name"])]
+        # User rule: ONLY Body Wash (or base Foam/Full wash on Bike/Scooter) is free on the 5th wash
+        body_services = [
+            s for s in services
+            if ai_manager.is_body_wash_service(s["name"], s.get("category_id") or payload.category_id)
+        ]
         if body_services:
             body_wash_discount = body_services[0]["price"]
             free_applied = True
