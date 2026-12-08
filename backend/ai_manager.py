@@ -305,6 +305,7 @@ async def get_ai_settings(db) -> Dict[str, Any]:
         "strict_vehicle_consistency": bool(cfg.get("strict_vehicle_consistency", True)),
         "offer_enabled": bool(cfg.get("offer_enabled", True)),
         "security_enabled": bool(cfg.get("security_enabled", True)),
+        "proxy_enabled": bool(cfg.get("proxy_enabled", True)),
     }
 
 
@@ -581,6 +582,7 @@ async def verify_vehicle_photo_anti_cheat(
         return False, "Please upload a live vehicle photo. / ದಯವಿಟ್ಟು ವಾಹನದ ಲೈವ್ ಫೋಟೋ ತೆಗೆಯಿರಿ.", {}
 
     settings = await get_ai_settings(db)
+    proxy_on = bool(settings.get("proxy_enabled", True))
     sha256_hash, dhash_val = compute_image_fingerprints(base64_photo)
 
     # If owner turned OFF the Security System (via PIN 78920), bypass all photo/anti-cheat/AI blocks
@@ -598,8 +600,8 @@ async def verify_vehicle_photo_anti_cheat(
         }
         return True, "Photo accepted (Security check is OFF)", meta
 
-    # Reject AI-generated metadata ONLY when uploaded (skip if clicked live with camera)
-    if is_uploaded_photo and ai_metadata_hit:
+    # Reject AI-generated metadata ONLY when uploaded and Proxy System is ON
+    if proxy_on and is_uploaded_photo and ai_metadata_hit:
         return (
             False,
             f"❌ AI-Generated Image Detected! Please use a real photo of your physical vehicle. / ❌ AI ರಚಿಸಿದ ಫೋಟೋ ಕಂಡುಬಂದಿದೆ! ದಯವಿಟ್ಟು ನಿಮ್ಮ ವಾಹನದ ನಿಜವಾದ ಫೋಟೋವನ್ನು ಮಾತ್ರ ಬಳಸಿ.",
@@ -645,7 +647,7 @@ async def verify_vehicle_photo_anti_cheat(
     effective_vnum = "" if norm_vnum in ("", "PENDING", "VEHICLE") else norm_vnum
 
     # 1. Instant duplicate / re-used photo anti-cheat check against already-booked washes
-    if settings.get("strict_duplicate_photo", True):
+    if proxy_on and settings.get("strict_duplicate_photo", True):
         try:
             past_cursor = db.bookings.find(
                 {
@@ -684,7 +686,7 @@ async def verify_vehicle_photo_anti_cheat(
         cached_meta = dict(cached_entry[1])
         c_plate = cached_meta.get("ai_detected_plate", "")
         c_type = cached_meta.get("ai_vehicle_type", "")
-        if is_uploaded_photo and cached_meta.get("is_ai_generated"):
+        if proxy_on and is_uploaded_photo and cached_meta.get("is_ai_generated"):
             return (
                 False,
                 "❌ AI-Generated / Fake Image Detected! Please upload or click a real photo of your physical vehicle. / ❌ AI ರಚಿಸಿದ ಅಥವಾ ನಕಲಿ ಫೋಟೋ ಕಂಡುಬಂದಿದೆ! ದಯವಿಟ್ಟು ನಿಮ್ಮ ವಾಹನದ ನಿಜವಾದ ಫೋಟೋವನ್ನು ಮಾತ್ರ ಬಳಸಿ.",
@@ -696,7 +698,7 @@ async def verify_vehicle_photo_anti_cheat(
                 "❌ Number Plate Not Visible! Please take a clear front/rear photo showing the full plate. / ❌ ನಂಬರ್ ಪ್ಲೇಟ್ ಸ್ಪಷ್ಟವಾಗಿ ಕಾಣಿಸುತ್ತಿಲ್ಲ! ದಯವಿಟ್ಟು ನಂಬರ್ ಪ್ಲೇಟ್ ಕಾಣುವಂತೆ ಫೋಟೋ ತೆಗೆಯಿರಿ.",
                 {"fraud_reason": "unreadable_plate", "ai_provider": cached_meta.get("ai_provider", "ai")},
             )
-        if settings["strict_plate_match"] and effective_vnum and c_plate and _plates_conflict(effective_vnum, c_plate):
+        if proxy_on and settings["strict_plate_match"] and effective_vnum and c_plate and _plates_conflict(effective_vnum, c_plate):
             return (
                 False,
                 f"❌ Proxy Blocked! Photo plate '{c_plate}' does not match '{effective_vnum}'. / ❌ ನಂಬರ್ ಪ್ಲೇಟ್ ಹೊಂದಾಣಿಕೆಯಾಗುತ್ತಿಲ್ಲ! ಫೋಟೋದಲ್ಲಿರುವ ನಂಬರ್ '{c_plate}' ಬೇರೆ ಇದೆ.",
@@ -708,15 +710,16 @@ async def verify_vehicle_photo_anti_cheat(
                 f"❌ Vehicle Type Mismatch! Photo shows a {c_type}, not '{category_id}'. / ❌ ವಾಹನದ ಪ್ರಕಾರ ಹೊಂದಾಣಿಕೆಯಾಗುತ್ತಿಲ್ಲ! ಫೋಟೋದಲ್ಲಿರುವ ವಾಹನ ({c_type}) ಬೇರೆ ಇದೆ.",
                 {"fraud_reason": "category_mismatch", "ai_provider": cached_meta.get("ai_provider", "ai")},
             )
-        lock_ok, lock_err = await check_vehicle_reregistration_lock(
-            db, c_plate or effective_vnum, settings.get("cooldown_hours", 2)
-        )
-        if not lock_ok:
-            return (
-                False,
-                lock_err,
-                {"fraud_reason": "reregistration_locked_2h", "detected_plate": c_plate or effective_vnum, "ai_provider": cached_meta.get("ai_provider", "ai")},
+        if proxy_on:
+            lock_ok, lock_err = await check_vehicle_reregistration_lock(
+                db, c_plate or effective_vnum, settings.get("cooldown_hours", 2)
             )
+            if not lock_ok:
+                return (
+                    False,
+                    lock_err,
+                    {"fraud_reason": "reregistration_locked_2h", "detected_plate": c_plate or effective_vnum, "ai_provider": cached_meta.get("ai_provider", "ai")},
+                )
         return True, f"AI Verified: {cached_meta.get('ai_description', 'Vehicle')} · {c_plate}", cached_meta
 
     # 3. Run AI Vision Analysis
@@ -752,13 +755,13 @@ async def verify_vehicle_photo_anti_cheat(
             f"❌ Proxy / Invalid Upload: No real vehicle detected in photo. ({reason or 'Please photograph your physical vehicle.'}) / ❌ ಫೋಟೋದಲ್ಲಿ ವಾಹನ ಕಂಡುಬಂದಿಲ್ಲ! ದಯವಿಟ್ಟು ನಿಮ್ಮ ವಾಹನದ ನಿಜವಾದ ಫೋಟೋವನ್ನು ಮಾತ್ರ ತೆಗೆಯಿರಿ.",
             {"fraud_reason": "no_vehicle", "ai_provider": provider},
         )
-    if settings["strict_ai_block"] and is_fake:
+    if proxy_on and settings["strict_ai_block"] and is_fake:
         return (
             False,
             "❌ Proxy / Screenshot Blocked! Photo looks like a screen/printed image or tampered plate. Capture the live physical vehicle. / ❌ ಸ್ಕ್ರೀನ್‌ಶಾಟ್ ಅಥವಾ ನಕಲಿ ಫೋಟೋ ಅನುಮತಿಸಲಾಗುವುದಿಲ್ಲ! ದಯವಿಟ್ಟು ವಾಹನದ ನೇರ ಲೈವ್ ಫೋಟೋ ತೆಗೆಯಿರಿ.",
             {"fraud_reason": "screenshot_fake", "ai_provider": provider},
         )
-    if settings["strict_ai_block"] and is_uploaded_photo and is_ai_img:
+    if proxy_on and settings["strict_ai_block"] and is_uploaded_photo and is_ai_img:
         return (
             False,
             "❌ AI-Generated Image Detected! Please capture or upload a real photo of your physical vehicle. / ❌ AI ರಚಿಸಿದ ಫೋಟೋ ಕಂಡುಬಂದಿದೆ! ದಯವಿಟ್ಟು ನಿಮ್ಮ ವಾಹನದ ನಿಜವಾದ ಫೋಟೋವನ್ನು ಮಾತ್ರ ಬಳಸಿ.",
@@ -770,7 +773,7 @@ async def verify_vehicle_photo_anti_cheat(
             "❌ Number Plate Not Visible! Please take a clear front or rear photo showing the full number plate clearly. / ❌ ನಂಬರ್ ಪ್ಲೇಟ್ ಸ್ಪಷ್ಟವಾಗಿ ಕಾಣಿಸುತ್ತಿಲ್ಲ! ದಯವಿಟ್ಟು ನಂಬರ್ ಪ್ಲೇಟ್ ಕಾಣುವಂತೆ ಮುಂಭಾಗ ಅಥವಾ ಹಿಂಭಾಗದ ಸ್ಪಷ್ಟ ಫೋಟೋ ತೆಗೆಯಿರಿ.",
             {"fraud_reason": "unreadable_plate", "ai_provider": provider},
         )
-    if settings["strict_plate_match"] and effective_vnum and detected_plate and _plates_conflict(effective_vnum, detected_plate):
+    if proxy_on and settings["strict_plate_match"] and effective_vnum and detected_plate and _plates_conflict(effective_vnum, detected_plate):
         return (
             False,
             f"❌ Proxy Blocked! Photo plate '{detected_plate}' does not match '{effective_vnum}'. / ❌ ನಂಬರ್ ಪ್ಲೇಟ್ ಹೊಂದಾಣಿಕೆಯಾಗುತ್ತಿಲ್ಲ! ಫೋಟೋದಲ್ಲಿರುವ ನಂಬರ್ '{detected_plate}' ಬೇರೆ ಇದೆ.",
@@ -784,7 +787,7 @@ async def verify_vehicle_photo_anti_cheat(
         )
 
     # 4. Anti-Proxy Vehicle Identity Check against historical washes for this plate
-    if settings["strict_vehicle_consistency"] and _is_valid_plate_format(detected_plate):
+    if proxy_on and settings["strict_vehicle_consistency"] and _is_valid_plate_format(detected_plate):
         try:
             prev_cursor = db.bookings.find(
                 {"vehicle_number": detected_plate, "ai_description": {"$nin": ["", None]}},
@@ -813,15 +816,16 @@ async def verify_vehicle_photo_anti_cheat(
             logger.warning(f"Historical consistency check skipped: {ex}")
 
     # 5. Anti-Proxy 2-Hour Same-Plate Re-Registration Lock
-    lock_ok, lock_err = await check_vehicle_reregistration_lock(
-        db, detected_plate or effective_vnum, settings.get("cooldown_hours", 2)
-    )
-    if not lock_ok:
-        return (
-            False,
-            lock_err,
-            {"fraud_reason": "reregistration_locked_2h", "detected_plate": detected_plate or effective_vnum, "ai_provider": provider},
+    if proxy_on:
+        lock_ok, lock_err = await check_vehicle_reregistration_lock(
+            db, detected_plate or effective_vnum, settings.get("cooldown_hours", 2)
         )
+        if not lock_ok:
+            return (
+                False,
+                lock_err,
+                {"fraud_reason": "reregistration_locked_2h", "detected_plate": detected_plate or effective_vnum, "ai_provider": provider},
+            )
 
     meta = {
         "vehicle_photo_hash": sha256_hash,

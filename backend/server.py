@@ -622,6 +622,7 @@ async def create_booking(payload: BookingCreate, request: Request):
     sys_settings = await ai_manager.get_ai_settings(db)
     security_on = bool(sys_settings.get("security_enabled", True))
     offer_on = bool(sys_settings.get("offer_enabled", True))
+    proxy_on = bool(sys_settings.get("proxy_enabled", True))
 
     if not payload.vehicle_photo:
         raise HTTPException(
@@ -660,14 +661,15 @@ async def create_booking(payload: BookingCreate, request: Request):
             or "WALKIN"
         )
 
-    # Enforce 2-hour same-plate anti-proxy re-registration lock (unless anonymous WALKIN when security is OFF)
+    # Enforce 2-hour same-plate anti-proxy re-registration lock when Proxy System is ON
     ai_cfg = await ai_manager.get_ai_settings(db)
-    lock_ok, lock_err = await ai_manager.check_vehicle_reregistration_lock(
-        db, norm_vnum, ai_cfg.get("cooldown_hours", 2)
-    )
-    if not lock_ok:
-        await ai_manager.log_fraud_attempt(db, norm_vnum, "reregistration_locked_2h", lock_err)
-        raise HTTPException(400, lock_err)
+    if ai_cfg.get("proxy_enabled", True):
+        lock_ok, lock_err = await ai_manager.check_vehicle_reregistration_lock(
+            db, norm_vnum, ai_cfg.get("cooldown_hours", 2)
+        )
+        if not lock_ok:
+            await ai_manager.log_fraud_attempt(db, norm_vnum, "reregistration_locked_2h", lock_err)
+            raise HTTPException(400, lock_err)
 
     # 2. Check 4-Paid-Wash (30-Day Rolling Cycle) Loyalty -> 5th Wash Body Wash FREE (only Body Wash / Full Wash counts)
     loyalty_info = await ai_manager.get_vehicle_loyalty_status(db, norm_vnum)
@@ -782,6 +784,7 @@ async def verify_photo_endpoint(payload: VerifyPhotoPayload):
     sys_settings = await ai_manager.get_ai_settings(db)
     security_on = bool(sys_settings.get("security_enabled", True))
     offer_on = bool(sys_settings.get("offer_enabled", True))
+    proxy_on = bool(sys_settings.get("proxy_enabled", True))
     valid, msg, meta = await ai_manager.verify_vehicle_photo_anti_cheat(
         db,
         "" if security_on else (payload.vehicle_number or ""),
@@ -804,7 +807,7 @@ async def verify_photo_endpoint(payload: VerifyPhotoPayload):
         "message": msg,
         "meta": meta,
         "loyalty": loyalty_info,
-        "controls": {"offer_enabled": offer_on, "security_enabled": security_on},
+        "controls": {"offer_enabled": offer_on, "security_enabled": security_on, "proxy_enabled": proxy_on},
     }
 
 
@@ -888,15 +891,21 @@ class SystemControlsUpdate(BaseModel):
     security_pin: str
     offer_enabled: Optional[bool] = None
     security_enabled: Optional[bool] = None
+    proxy_enabled: Optional[bool] = None
+
+
+def _controls_response(settings: dict) -> dict:
+    return {
+        "offer_enabled": bool(settings.get("offer_enabled", True)),
+        "security_enabled": bool(settings.get("security_enabled", True)),
+        "proxy_enabled": bool(settings.get("proxy_enabled", True)),
+    }
 
 
 @api_router.get("/system/controls")
 async def get_system_controls():
     settings = await ai_manager.get_ai_settings(db)
-    return {
-        "offer_enabled": bool(settings.get("offer_enabled", True)),
-        "security_enabled": bool(settings.get("security_enabled", True)),
-    }
+    return _controls_response(settings)
 
 
 @api_router.post("/system/verify-security-pin")
@@ -907,11 +916,7 @@ async def verify_master_security_pin(payload: SecurityPinRequest):
             "Invalid Security PIN! / ತಪ್ಪಾದ ಭದ್ರತಾ ಪಿನ್!",
         )
     settings = await ai_manager.get_ai_settings(db)
-    return {
-        "success": True,
-        "offer_enabled": bool(settings.get("offer_enabled", True)),
-        "security_enabled": bool(settings.get("security_enabled", True)),
-    }
+    return {"success": True, **_controls_response(settings)}
 
 
 @api_router.post("/system/controls")
@@ -927,14 +932,12 @@ async def update_system_controls(payload: SystemControlsUpdate):
         update_doc["offer_enabled"] = bool(payload.offer_enabled)
     if payload.security_enabled is not None:
         update_doc["security_enabled"] = bool(payload.security_enabled)
+    if payload.proxy_enabled is not None:
+        update_doc["proxy_enabled"] = bool(payload.proxy_enabled)
     update_doc["_id"] = "ai_settings"
     await db.config.update_one({"_id": "ai_settings"}, {"$set": update_doc}, upsert=True)
     settings = await ai_manager.get_ai_settings(db)
-    return {
-        "success": True,
-        "offer_enabled": bool(settings.get("offer_enabled", True)),
-        "security_enabled": bool(settings.get("security_enabled", True)),
-    }
+    return {"success": True, **_controls_response(settings)}
 
 
 @api_router.get("/bookings/latest-id")
