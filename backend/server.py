@@ -308,6 +308,7 @@ class Booking(BaseModel):
     ai_provider: Optional[str] = None
     ai_description: Optional[str] = None
     ai_detected_plate: Optional[str] = None
+    ai_vehicle_type: Optional[str] = None
 
 
 class CompleteBookingRequest(BaseModel):
@@ -685,6 +686,20 @@ async def create_booking(payload: BookingCreate, request: Request):
             if ai_manager.is_body_wash_service(s["name"], s.get("category_id") or payload.category_id)
         ]
         if body_services:
+            if not ai_cfg.get("proxy_enabled", False) and payload.payment_method == "online":
+                cutoff_iso = (ai_manager.now_ist_dt() - timedelta(minutes=15)).isoformat()
+                pending_free = await db.bookings.find_one({
+                    "vehicle_number": norm_vnum,
+                    "free_body_wash_applied": True,
+                    "status": "pending",
+                    "payment_status": "pending",
+                    "created_at": {"$gte": cutoff_iso},
+                })
+                if pending_free:
+                    raise HTTPException(
+                        400,
+                        "A pending free-wash payment already exists for this vehicle. Please complete or wait 15 minutes before retrying. / ಈ ವಾಹನಕ್ಕೆ ಈಗಾಗಲೇ ಉಚಿತ ವಾಶ್ ಬುಕಿಂಗ್ ಬಾಕಿ ಇದೆ."
+                    )
             body_wash_discount = body_services[0]["price"]
             free_applied = True
             logger.info(
@@ -731,6 +746,7 @@ async def create_booking(payload: BookingCreate, request: Request):
         ai_provider=photo_meta.get("ai_provider"),
         ai_description=photo_meta.get("ai_description", ""),
         ai_detected_plate=norm_vnum,
+        ai_vehicle_type=photo_meta.get("ai_vehicle_type"),
         payment_method=payload.payment_method,
         payment_provider=payload.payment_provider if payload.payment_method == "online" else None,
         payment_status=payment_status,

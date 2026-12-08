@@ -486,11 +486,64 @@ def _categories_conflict(selected_cat: str, ai_type: str) -> bool:
         return False
     sc = selected_cat.lower()
     at = ai_type.lower()
-    if sc in ("bike", "scooter") and at in ("car", "commercial"):
-        return True
-    if sc in ("small_car", "xuv", "7seater", "car") and at in ("bike", "scooter"):
-        return True
+    if sc == "others":
+        return False
+    if sc in ("bike", "scooter"):
+        return at not in ("bike", "scooter")
+    if sc in ("small_car", "xuv", "7seater", "car"):
+        return at != "car"
+    if sc == "auto":
+        return at != "auto"
+    if sc == "ape_auto":
+        return at not in ("auto", "commercial")
+    if sc in ("tt", "tractor", "tata_ace", "bolero_leyland", "jcb"):
+        return at != "commercial"
     return False
+
+
+async def _check_historical_vehicle_consistency(
+    db, detected_plate: str, ai_type: str, ai_color: str, ai_desc: str, provider: str
+) -> Tuple[bool, Optional[str], Dict[str, Any]]:
+    """Reject cross-type swaps (e.g. bike plate reused on car) or blatant color swaps."""
+    if not _is_valid_plate_format(detected_plate):
+        return True, None, {}
+    try:
+        prev_cursor = db.bookings.find(
+            {
+                "vehicle_number": detected_plate,
+                "$or": [{"payment_status": "paid"}, {"status": {"$in": ["queued", "completed"]}}],
+            },
+            {"_id": 0, "ai_description": 1, "ai_vehicle_type": 1, "category_id": 1},
+        ).sort("created_at", -1).limit(3)
+        prev_docs = await prev_cursor.to_list(3)
+        for pdoc in prev_docs:
+            p_type = (pdoc.get("ai_vehicle_type") or "").lower()
+            p_desc = pdoc.get("ai_description") or ""
+            p_cat = (pdoc.get("category_id") or "").lower()
+            if p_type and ai_type and p_type != "none" and ai_type != "none":
+                p_group = "bike" if p_type in ("bike", "scooter") else p_type
+                a_group = "bike" if ai_type in ("bike", "scooter") else ai_type
+                if p_group != a_group:
+                    return (
+                        False,
+                        f"❌ Proxy Vehicle Swap Blocked! {detected_plate} was previously '{p_desc or p_type}', not a {ai_type}. / ❌ ಬೇರೆ ವಾಹನದ ಬದಲಾವಣೆ ಪತ್ತೆಯಾಗಿದೆ! {detected_plate} ಹಿಂದಿನ ದಾಖಲೆಯಲ್ಲಿ '{p_desc or p_type}' ಆಗಿತ್ತು.",
+                        {"fraud_reason": "proxy_vehicle_swap", "ai_provider": provider},
+                    )
+            elif p_cat and _categories_conflict(p_cat, ai_type):
+                return (
+                    False,
+                    f"❌ Proxy Vehicle Swap Blocked! {detected_plate} was previously registered as '{p_cat}', not a {ai_type}. / ❌ ಬೇರೆ ವಾಹನದ ಬದಲಾವಣೆ ಪತ್ತೆಯಾಗಿದೆ! {detected_plate} ಹಿಂದಿನ ದಾಖಲೆಯಲ್ಲಿ '{p_cat}' ಆಗಿತ್ತು.",
+                    {"fraud_reason": "proxy_vehicle_swap", "ai_provider": provider},
+                )
+            if p_desc and _colors_strongly_conflict(p_desc, ai_color, ai_desc):
+                return (
+                    False,
+                    f"❌ Proxy Vehicle Swap Blocked! {detected_plate} was previously '{p_desc}', but this looks like '{ai_desc}'. / ❌ ಬೇರೆ ಬಣ್ಣದ/ಮಾದರಿಯ ವಾಹನ ಪತ್ತೆಯಾಗಿದೆ! {detected_plate} ಹಿಂದಿನ ದಾಖಲೆಯಲ್ಲಿ '{p_desc}' ಆಗಿತ್ತು.",
+                    {"fraud_reason": "proxy_color_swap", "ai_provider": provider},
+                )
+    except Exception as ex:
+        logger.warning(f"Historical consistency check skipped: {ex}")
+    return True, None, {}
 
 
 def _is_valid_plate_format(plate: str) -> bool:
@@ -657,17 +710,26 @@ async def verify_vehicle_photo_anti_cheat(
 
     # 1. Instant duplicate / re-used photo anti-cheat check against already-booked washes
     if block_proxy and settings.get("strict_duplicate_photo", True):
+        paid_or_active = {"$or": [{"payment_status": "paid"}, {"status": {"$in": ["queued", "completed"]}}]}
         try:
+            exact_hit = await db.bookings.find_one(
+                {"vehicle_photo_hash": sha256_hash, **paid_or_active},
+                {"_id": 0, "vehicle_number": 1},
+            )
+            if exact_hit:
+                return (
+                    False,
+                    "❌ Duplicate Photo Detected! You cannot reuse an old photo. Please capture a fresh live photo. / ❌ ಹಳೆಯ ಫೋಟೋವನ್ನು ಮತ್ತೆ ಬಳಸುವಂತಿಲ್ಲ! ದಯವಿಟ್ಟು ಈಗಿನ ಹೊಸ ಲೈವ್ ಫೋಟೋ ತೆಗೆಯಿರಿ.",
+                    {"fraud_reason": "exact_duplicate_hash"},
+                )
             past_cursor = db.bookings.find(
                 {
-                    "$or": [
-                        {"vehicle_photo_hash": sha256_hash},
-                        {"vehicle_photo_dhash": {"$exists": True, "$ne": None}},
-                    ]
+                    "vehicle_photo_dhash": {"$exists": True, "$ne": None},
+                    **paid_or_active,
                 },
                 {"_id": 0, "vehicle_number": 1, "vehicle_photo_hash": 1, "vehicle_photo_dhash": 1, "ai_description": 1},
-            ).limit(300)
-            past_records = await past_cursor.to_list(300)
+            ).sort("created_at", -1).limit(500)
+            past_records = await past_cursor.to_list(500)
         except Exception:
             past_records = []
 
@@ -695,30 +757,39 @@ async def verify_vehicle_photo_anti_cheat(
         cached_meta = dict(cached_entry[1])
         c_plate = cached_meta.get("ai_detected_plate", "")
         c_type = cached_meta.get("ai_vehicle_type", "")
+        c_color = cached_meta.get("ai_vehicle_color", "")
+        c_desc = cached_meta.get("ai_description", "")
+        c_prov = cached_meta.get("ai_provider", "ai")
         if block_proxy and is_uploaded_photo and cached_meta.get("is_ai_generated"):
             return (
                 False,
                 "❌ AI-Generated / Fake Image Detected! Please upload or click a real photo of your physical vehicle. / ❌ AI ರಚಿಸಿದ ಅಥವಾ ನಕಲಿ ಫೋಟೋ ಕಂಡುಬಂದಿದೆ! ದಯವಿಟ್ಟು ನಿಮ್ಮ ವಾಹನದ ನಿಜವಾದ ಫೋಟೋವನ್ನು ಮಾತ್ರ ಬಳಸಿ.",
-                {"fraud_reason": "ai_generated_image", "ai_provider": cached_meta.get("ai_provider", "ai")},
+                {"fraud_reason": "ai_generated_image", "ai_provider": c_prov},
             )
         if require_ai_plate and not _is_valid_plate_format(c_plate):
             return (
                 False,
                 "❌ Number Plate Not Visible! Please take a clear front/rear photo showing the full plate. / ❌ ನಂಬರ್ ಪ್ಲೇಟ್ ಸ್ಪಷ್ಟವಾಗಿ ಕಾಣಿಸುತ್ತಿಲ್ಲ! ದಯವಿಟ್ಟು ನಂಬರ್ ಪ್ಲೇಟ್ ಕಾಣುವಂತೆ ಫೋಟೋ ತೆಗೆಯಿರಿ.",
-                {"fraud_reason": "unreadable_plate", "ai_provider": cached_meta.get("ai_provider", "ai")},
+                {"fraud_reason": "unreadable_plate", "ai_provider": c_prov},
             )
         if block_proxy and settings["strict_plate_match"] and effective_vnum and c_plate and _plates_conflict(effective_vnum, c_plate):
             return (
                 False,
                 f"❌ Proxy Blocked! Photo plate '{c_plate}' does not match '{effective_vnum}'. / ❌ ನಂಬರ್ ಪ್ಲೇಟ್ ಹೊಂದಾಣಿಕೆಯಾಗುತ್ತಿಲ್ಲ! ಫೋಟೋದಲ್ಲಿರುವ ನಂಬರ್ '{c_plate}' ಬೇರೆ ಇದೆ.",
-                {"fraud_reason": "plate_mismatch", "detected_plate": c_plate, "ai_provider": cached_meta.get("ai_provider", "ai")},
+                {"fraud_reason": "plate_mismatch", "detected_plate": c_plate, "ai_provider": c_prov},
             )
         if settings["strict_vehicle_consistency"] and _categories_conflict(category_id, c_type):
             return (
                 False,
                 f"❌ Vehicle Type Mismatch! Photo shows a {c_type}, not '{category_id}'. / ❌ ವಾಹನದ ಪ್ರಕಾರ ಹೊಂದಾಣಿಕೆಯಾಗುತ್ತಿಲ್ಲ! ಫೋಟೋದಲ್ಲಿರುವ ವಾಹನ ({c_type}) ಬೇರೆ ಇದೆ.",
-                {"fraud_reason": "category_mismatch", "ai_provider": cached_meta.get("ai_provider", "ai")},
+                {"fraud_reason": "category_mismatch", "ai_provider": c_prov},
             )
+        if block_proxy and settings["strict_vehicle_consistency"]:
+            ok_hist, err_hist, meta_hist = await _check_historical_vehicle_consistency(
+                db, c_plate, c_type, c_color, c_desc, c_prov
+            )
+            if not ok_hist:
+                return False, err_hist, meta_hist
         if block_proxy:
             lock_ok, lock_err = await check_vehicle_reregistration_lock(
                 db, c_plate or effective_vnum, settings.get("cooldown_hours", 2)
@@ -727,9 +798,9 @@ async def verify_vehicle_photo_anti_cheat(
                 return (
                     False,
                     lock_err,
-                    {"fraud_reason": "reregistration_locked_2h", "detected_plate": c_plate or effective_vnum, "ai_provider": cached_meta.get("ai_provider", "ai")},
+                    {"fraud_reason": "reregistration_locked_2h", "detected_plate": c_plate or effective_vnum, "ai_provider": c_prov},
                 )
-        return True, f"AI Verified: {cached_meta.get('ai_description', 'Vehicle')} · {c_plate}", cached_meta
+        return True, f"AI Verified: {c_desc or 'Vehicle'} · {c_plate}", cached_meta
 
     # 3. Run AI Vision Analysis
     ai_result = None
@@ -796,33 +867,12 @@ async def verify_vehicle_photo_anti_cheat(
         )
 
     # 4. Anti-Proxy Vehicle Identity Check against historical washes for this plate
-    if block_proxy and settings["strict_vehicle_consistency"] and _is_valid_plate_format(detected_plate):
-        try:
-            prev_cursor = db.bookings.find(
-                {"vehicle_number": detected_plate, "ai_description": {"$nin": ["", None]}},
-                {"_id": 0, "ai_description": 1, "ai_vehicle_type": 1},
-            ).sort("created_at", -1).limit(3)
-            prev_docs = await prev_cursor.to_list(3)
-            for pdoc in prev_docs:
-                p_type = (pdoc.get("ai_vehicle_type") or "").lower()
-                p_desc = pdoc.get("ai_description") or ""
-                if p_type and ai_type and p_type != "none" and ai_type != "none":
-                    if (p_type in ("bike", "scooter") and ai_type in ("car", "commercial")) or (
-                        p_type in ("car", "commercial") and ai_type in ("bike", "scooter")
-                    ):
-                        return (
-                            False,
-                            f"❌ Proxy Vehicle Swap Blocked! {detected_plate} was previously '{p_desc}', not a {ai_type}. / ❌ ಬೇರೆ ವಾಹನದ ಬದಲಾವಣೆ ಪತ್ತೆಯಾಗಿದೆ! {detected_plate} ಹಿಂದಿನ ದಾಖಲೆಯಲ್ಲಿ '{p_desc}' ಆಗಿತ್ತು.",
-                            {"fraud_reason": "proxy_vehicle_swap", "ai_provider": provider},
-                        )
-                if p_desc and _colors_strongly_conflict(p_desc, ai_color, ai_desc):
-                    return (
-                        False,
-                        f"❌ Proxy Vehicle Swap Blocked! {detected_plate} was previously '{p_desc}', but this looks like '{ai_desc}'. / ❌ ಬೇರೆ ಬಣ್ಣದ/ಮಾದರಿಯ ವಾಹನ ಪತ್ತೆಯಾಗಿದೆ! {detected_plate} ಹಿಂದಿನ ದಾಖಲೆಯಲ್ಲಿ '{p_desc}' ಆಗಿತ್ತು.",
-                        {"fraud_reason": "proxy_color_swap", "ai_provider": provider},
-                    )
-        except Exception as ex:
-            logger.warning(f"Historical consistency check skipped: {ex}")
+    if block_proxy and settings["strict_vehicle_consistency"]:
+        ok_hist, err_hist, meta_hist = await _check_historical_vehicle_consistency(
+            db, detected_plate, ai_type, ai_color, ai_desc, provider
+        )
+        if not ok_hist:
+            return False, err_hist, meta_hist
 
     # 5. Anti-Proxy 2-Hour Same-Plate Re-Registration Lock (active when Allow Proxy is OFF)
     if block_proxy:
@@ -844,6 +894,7 @@ async def verify_vehicle_photo_anti_cheat(
         "ai_description": ai_desc or reason or f"Verified by {provider}",
         "ai_detected_plate": detected_plate,
         "ai_vehicle_type": ai_type,
+        "ai_vehicle_color": ai_color,
         "ai_certain_category_id": certain_cat_id or "",
         "ai_certain_parent_id": certain_parent_id or "",
         "ai_category_certain": bool(is_cat_certain),
